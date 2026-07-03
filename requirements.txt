@@ -1,0 +1,9 @@
+streamlit
+pandas
+yfinance
+openpyxl
+matplotlib
+requests
+lxml
+tabulate
+anthropic
