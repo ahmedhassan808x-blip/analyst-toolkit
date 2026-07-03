@@ -1,0 +1,10 @@
+.env
+**/.env
+**/cache/
+**/state.json
+**/__pycache__/
+*.xlsx
+morning_brief.md
+*_tearsheet.md
+*_analysis.md
+*_riskdiff.md
