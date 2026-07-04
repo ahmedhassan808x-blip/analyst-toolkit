@@ -21,6 +21,14 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+import os
+try:
+    for _k in ("ANTHROPIC_API_KEY", "FMP_API_KEY"):
+        if _k in st.secrets:
+            os.environ[_k] = st.secrets[_k]
+except Exception:
+    pass  # no secrets file (local run) — tools fall back to .env files
+
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = {
     "screener": ROOT / "stock-screener",
@@ -68,6 +76,7 @@ page = st.sidebar.radio("Workflow stage", [
     "2 · Tear Sheet",
     "3 · Filings Analyzer",
     "4 · Portfolio Monitor",
+    "5 · Valuation",
     "About",
 ])
 st.sidebar.markdown("---")
@@ -92,7 +101,11 @@ if page.startswith("1"):
         with st.spinner("Fetching data and scoring (first run ~1 min)..."):
             ok, log = run_tool(TOOLS["screener"], ["screener.py"])
         if not ok:
-            st.error("Screener failed"); st.code(log); st.stop()
+            st.warning("Live data fetch is rate-limited on cloud hosting "
+                       "(Yahoo Finance blocks datacenter IPs). Showing the "
+                       "latest cached run below — clone the repo to run live.")
+            with st.expander("Run log"):
+                st.code(log)
         st.session_state["screener_ran"] = True
 
     xlsx = TOOLS["screener"] / "screener_output.xlsx"
@@ -107,7 +120,7 @@ if page.startswith("1"):
         st.dataframe(
             df.style.background_gradient(subset=["composite_score"],
                                          cmap="RdYlGn"),
-            use_container_width=True, height=420)
+            width="stretch", height=420)
 
         st.subheader("Factor profile — top 10")
         top = df.head(10)[["score_value", "score_quality",
@@ -190,6 +203,127 @@ elif page.startswith("4"):
             st.code(log)
 
     show_markdown_file(TOOLS["monitor"] / "morning_brief.md")
+
+
+# ----------------------------------------------------------- valuation ----
+elif page.startswith("5"):
+    import sys as _sys
+    _sys.path.insert(0, str(TOOLS_VAL := ROOT / "valuation-engine"))
+    import compute as C
+
+    st.title("Valuation — Live Analysis")
+    st.caption("Trading comps + 5-yr DCF + football field for any US-listed "
+               "non-financial company. Data: Financial Modeling Prep. "
+               "Adjust assumptions below — everything recalculates.")
+
+    c1, c2 = st.columns([1, 2])
+    ticker = c1.text_input("Ticker", "ADBE").upper().strip()
+    peers_in = c2.text_input("Peers (comma-separated)", "CRM,MSFT,ORCL,INTU")
+
+    if st.button("Run valuation", type="primary") and ticker:
+        try:
+            from fmp_data import get_target_data_fmp, get_peer_data_fmp
+            with st.spinner(f"Fetching {ticker} + peers from FMP..."):
+                tgt = get_target_data_fmp(ticker)
+                peers = get_peer_data_fmp(
+                    [p.strip() for p in peers_in.split(",") if p.strip()])
+            st.session_state["val_tgt"], st.session_state["val_peers"] = tgt, peers
+        except Exception as e:
+            st.error(f"Data fetch failed: {e}")
+            st.info("Check the ticker is US-listed, peers are valid, and an "
+                    "FMP_API_KEY is configured (free at financialmodelingprep.com).")
+
+    if "val_tgt" in st.session_state:
+        tgt, peers = st.session_state["val_tgt"], st.session_state["val_peers"]
+        base = C.default_assumptions(tgt)
+
+        with st.expander("Assumptions (defaults seeded from actuals — challenge them)"):
+            a1, a2, a3 = st.columns(3)
+            g1 = a1.slider("Rev growth Yr1", -0.10, 0.40, float(base.g_y1), 0.005, format="%.1%%")
+            g5 = a1.slider("Rev growth Yr5 (fade to)", 0.00, 0.10, float(base.g_y5), 0.005, format="%.1%%")
+            m1 = a2.slider("EBIT margin Yr1", 0.0, 0.6, float(base.margin_y1), 0.005, format="%.1%%")
+            m5 = a2.slider("EBIT margin Yr5", 0.0, 0.6, float(base.margin_y5), 0.005, format="%.1%%")
+            gt = a3.slider("Terminal growth", 0.00, 0.04, float(base.g_term), 0.0025, format="%.2%%")
+            dw = a3.slider("Debt weight (WACC)", 0.0, 0.5, float(base.debt_w), 0.05, format="%.0%%")
+        a = C.Assumptions(g_y1=g1, g_y5=g5, margin_y1=m1, margin_y5=m5,
+                          tax=base.tax, dna_pct=base.dna_pct,
+                          capex_pct=base.capex_pct, nwc_pct=base.nwc_pct,
+                          rf=base.rf, erp=base.erp, kd=base.kd,
+                          debt_w=dw, g_term=gt)
+
+        d = C.dcf(tgt, a)
+        sens = C.sensitivity(tgt, a)
+        comps = C.comps_implied(tgt, peers)
+        ff = C.football_field(tgt, d, sens, comps)
+
+        st.subheader(f"{tgt['name']} ({tgt['ticker']})")
+        m1c, m2c, m3c, m4c = st.columns(4)
+        m1c.metric("Current price", f"${tgt['price']:,.2f}")
+        m2c.metric("DCF value / share", f"${d['per_share']:,.2f}",
+                   f"{d['upside']:+.1%} vs price")
+        m3c.metric("WACC", f"{d['wacc']:.2%}")
+        m4c.metric("Enterprise value", f"${d['ev']/1000:,.1f}bn")
+
+        # Football field
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(figsize=(9, 0.6 * len(ff) + 1))
+        labels = [r["method"] for r in ff][::-1]
+        lows = [r["low"] for r in ff][::-1]
+        highs = [r["high"] for r in ff][::-1]
+        ax.barh(labels, [h - l for l, h in zip(lows, highs)], left=lows,
+                color="#1F3864", height=0.5)
+        ax.axvline(tgt["price"], color="#C00000", lw=2, ls="--",
+                   label=f"Price ${tgt['price']:,.0f}")
+        ax.axvline(d["per_share"], color="#2E7D32", lw=2,
+                   label=f"DCF ${d['per_share']:,.0f}")
+        ax.set_xlabel("Implied value per share ($)")
+        ax.legend(loc="lower right", fontsize=8)
+        ax.spines[["top", "right"]].set_visible(False)
+        st.pyplot(fig)
+
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**Peer multiples**")
+            st.dataframe(pd.DataFrame(peers).set_index("ticker")
+                         [["name", "ev_ebitda", "ev_revenue", "pe_fwd"]]
+                         .rename(columns={"name": "Company", "ev_ebitda": "EV/EBITDA",
+                                          "ev_revenue": "EV/Rev", "pe_fwd": "P/E"})
+                         .style.format({"EV/EBITDA": "{:.1f}x", "EV/Rev": "{:.1f}x",
+                                        "P/E": "{:.1f}x"}, na_rep="n/a"),
+                         width="stretch")
+        with right:
+            st.markdown("**Sensitivity — value/share (WACC × terminal g)**")
+            sdf = pd.DataFrame(sens["grid"],
+                               index=[f"{w:.1%}" for w in sens["wacc_axis"]],
+                               columns=[f"{g:.2%}" for g in sens["g_axis"]])
+            st.dataframe(sdf.style.background_gradient(cmap="RdYlGn", axis=None)
+                         .format("${:,.0f}", na_rep="n/m"), width="stretch")
+
+        st.markdown("**5-year FCFF build ($mm)**")
+        rows = d["rows"]
+        fdf = pd.DataFrame({"Revenue": rows["revenue"], "Growth": rows["growth"],
+                            "EBIT": rows["ebit"], "Margin": rows["margin"],
+                            "NOPAT": rows["nopat"], "D&A": rows["dna"],
+                            "Capex": rows["capex"], "ΔNWC": rows["dnwc"],
+                            "FCF": rows["fcf"]},
+                           index=[f"Year {t}" for t in range(1, 6)]).T
+        st.dataframe(fdf.style.format(lambda v: f"{v:.1%}" if abs(v) < 1
+                                      else f"{v:,.0f}"), width="stretch")
+
+        # Excel download — same inputs, full live-formula model
+        from model_builder import build_model
+        import tempfile, os as _os
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tf:
+            build_model(tgt, [{"ticker": tgt["ticker"], "name": tgt["name"],
+                               "mkt_cap": (tgt["shares"] or 0) * (tgt["price"] or 0),
+                               "ev": None, "ev_ebitda": None, "ev_revenue": None,
+                               "pe_fwd": None}] + peers, tf.name)
+            data = open(tf.name, "rb").read()
+            _os.unlink(tf.name)
+        st.download_button("⬇ Download full Excel model (live formulas)",
+                           data, file_name=f"{tgt['ticker']}_valuation.xlsx")
+        st.caption("The Excel model uses the *default* assumptions from actuals; "
+                   "yellow cells inside let you replicate any scenario above.")
 
 
 # --------------------------------------------------------------- about ----
